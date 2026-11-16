@@ -1722,9 +1722,102 @@ void ProcessDetection()
                         }
                         pca4 = wrap45(0.5f * atan2f(2.0f * sxy, sxx - syy));
                     }
-                    if (fabsf(rot) < ROT_DEAD)      rot = 0.0f;
-                    else if (rot >  ROT_MAX)        rot =  ROT_MAX;
-                    else if (rot < -ROT_MAX)        rot = -ROT_MAX;
+                    // ===== 限速 + 阻尼（板端，不改飞控）=====
+                    // 飞控：yaw_rate = 0.8 * rotation（纯P、无阻尼、链路延迟0.2~0.5s）→ 必过冲摆振
+                    // 板端对策：
+                    //   ① 限速：发送值封顶 ±SEND_MAX，飞控角速度自然封在 0.8*SEND_MAX
+                    //   ② 阻尼：send = rot - KD*(rot - rot_prev)
+                    //      角度在快速变化（正在冲过头）时，差值方向相反，等于提前踩刹车
+                    const float SEND_MAX = 8.0f * 3.14159265f / 180.0f;   // 大角度限速：发值封顶 8°（角速度≤6.4°/s，防转头）
+                    const float DEAD     = 0.5f * 3.14159265f / 180.0f;   // 死区：偏角<0.5° 不修（发0，防抖动）
+                    const float KD       = 0.20f;                          // 阻尼系数
+                    const float LAT_S    = 0.25f;                          // 飞控链路延迟(s)
+                    const float TOL      = 1.5f * 3.14159265f / 180.0f;    // 锁存门槛 1.5°（3°→1.5°：转头在1.5~3°时不缩水，回修更快）
+                    const float LOCK_LIM = 2.0f * 3.14159265f / 180.0f;    // 锁存后发送上限 2.0°
+                    const float LOCK_GAIN= 1.20f;                          // 锁存后 1.2×（比例减速：偏角越小发得越小；轻微放大只为克服摩擦）
+                    const float UNLOCK   = 2.5f * 3.14159265f / 180.0f;    // 解锁 2.5°（迟滞：锁<1.5%，解>2.5%，中间保持不抖）
+                    const float JUMP_MAX = 10.0f * 3.14159265f / 180.0f;   // 单帧最大可信变化 10°(≈330°/s，物理不可能)
+                    static float rot_prev = 0.0f;
+                    static int   small_cnt = 0;                            // 连续 <3° 帧数
+                    static bool  locked = false;                           // 已锁存"放行下降"
+
+                    // ===== 跳变抑制（孔错配防护）=====
+                    // 单帧角度突变 >10° 物理不可能（30ms 转10°=330°/s），判定四孔错配，沿用上一帧
+                    // 关键：只抑制前 2 帧；若连续 3 帧都"跳"，说明真实角度确实变了（如板子被移动），
+                    //       必须接受新值，否则 rot_jump_prev 永不更新 → 死锁（曾导致"不转了"）
+                    static float rot_jump_prev = 0.0f;
+                    static bool  rot_jump_init = false;
+                    static int   jump_cnt = 0;
+                    if (rot_jump_init && fabsf(rot - rot_jump_prev) > JUMP_MAX) {
+                        jump_cnt++;
+                        if (jump_cnt <= 2) {
+                            rotating_logger->info("跳变抑制 raw={:.2f}° 上帧={:.2f}° 差={:.2f}° cnt={}",
+                                rot * 57.2957795f, rot_jump_prev * 57.2957795f,
+                                (rot - rot_jump_prev) * 57.2957795f, jump_cnt);
+                            rot = rot_jump_prev;                       // 沿用上一帧
+                        } else {
+                            rotating_logger->info("跳变接受 raw={:.2f}° 上帧={:.2f}° 连续{}帧 → 采信新值",
+                                rot * 57.2957795f, rot_jump_prev * 57.2957795f, jump_cnt);
+                            rot_jump_prev = rot;                       // 连续跳变：接受新值
+                            jump_cnt = 0;
+                        }
+                    } else {
+                        rot_jump_prev = rot;
+                        jump_cnt = 0;
+                        rot_jump_init = true;
+                    }
+
+                    float d_rot = rot - rot_prev;
+                    rot_prev = rot;
+                    const float rot_raw = rot;
+
+                    // ===== 持续 <3° 锁存 =====
+                    // 连续 30 帧(≈1s) |rot|<3° → 锁存，之后一直发 <3°（噪声顶不出去）
+                    // 偏角重新 >5° → 解锁，恢复正常纠偏
+                    if (fabsf(rot) < TOL) {
+                        if (small_cnt < 30) small_cnt++;
+                        if (small_cnt >= 30) locked = true;
+                    } else {
+                        small_cnt = 0;
+                        if (fabsf(rot) > UNLOCK) locked = false;
+                    }
+
+                    float send_v;
+                    // 过冲后"不往回修"：偏角在 10° 内且正在远离 0（惯性还在往外走）→ 发 0 停住
+                    // 这一条专门治"转过头再往回拽"造成的来回摆；正常趋近 0 时 d_rot 与 rot 反号，不会命中
+                    const bool overshoot = (fabsf(rot) < 10.0f * 3.14159265f / 180.0f) && (rot * d_rot > 0.0f);
+                    if (fabsf(rot) < DEAD) {
+                        send_v = 0.0f;                                     // 死区：角度已经很小，不修
+                    } else if (overshoot) {
+                        send_v = 0.0f;                                     // 转过头了：不往回修，停住
+                    } else if (locked) {
+                        // 已锁存：一直发 <3° 的小值（打6折 + 封顶2.0°），让飞控慢慢靠上 0，不冲过
+                        send_v = rot * LOCK_GAIN;
+                        if (send_v >  LOCK_LIM) send_v =  LOCK_LIM;
+                        if (send_v < -LOCK_LIM) send_v = -LOCK_LIM;
+                    } else {
+                        // 未锁存：正常纠偏 + 过冲预测刹车
+                        send_v = rot - KD * d_rot;
+                        float w_rad = d_rot / 0.033f;                  // 角速度 rad/s
+                        float rot_pred = rot + w_rad * LAT_S;          // 预测延迟后的位置
+                        if (rot * rot_pred < 0.0f && fabsf(rot) < 8.0f * 3.14159265f / 180.0f) {
+                            send_v = 0.0f;                             // 会越过零点：刹车
+                        }
+                        if (send_v >  SEND_MAX) send_v =  SEND_MAX;
+                        if (send_v < -SEND_MAX) send_v = -SEND_MAX;
+                    }
+                    // 变化明显才记（>1°）
+                    if ((fabsf(send_v - rot_raw) > 1.0f * 3.14159265f / 180.0f || locked) && !std::isinf(send_v)) {
+                        static int lock_log_cnt = 0;
+                        if (locked && (++lock_log_cnt % 30 == 1)) {
+                            rotating_logger->info("锁存 raw={:.2f}° cnt={} → send={:.2f}°",
+                                rot_raw * 57.2957795f, small_cnt, send_v * 57.2957795f);
+                        } else if (!locked) {
+                            rotating_logger->info("刹/阻 raw={:.2f}° d={:.2f}° → send={:.2f}°",
+                                rot_raw * 57.2957795f, d_rot * 57.2957795f, send_v * 57.2957795f);
+                        }
+                    }
+                    rot = send_v;
                     rotation = rot;
                     // 2026-11-13：三路角度不再单独打一行，收进「纠偏」汇总行
                     diag_rect_deg = rect_rot * 57.2957795f;
@@ -1736,7 +1829,7 @@ void ProcessDetection()
 
                 cv::Point2f aim = calculateMeanPoint(top_centers); // 到各孔中心距离最短的点 = 质心
                 er_center = aim;
-                y = aim.x - 640; // 横向偏移（图像宽度中心 = 1280/2）
+                y = aim.x - 660; // 横向偏移（基准 660，2026-11-13 定；640→600→680→660）
                 x = aim.y - 360; // 纵向偏移（基准 360 = 图像中心，2026-11-10 定）
 
                 // 横向 dy：三档阈值
