@@ -1720,7 +1720,7 @@ void ProcessDetection()
         if (contour_queue.pop(data, 0))
         {
             g_last_detect_ms.store(now_ms());
-            const float dk1 = 0.04f;  // 2026-12-31: 中档 0.05 -> 0.04
+            const float dk1 = 0.036f;  // 2026-12-31: 中档 0.05->0.036; *COMP_K(1.11)=0.03996 ≈ 0.04m 实发
             const float dk2 = 0.15f;
             float x = 0.0; // 纵向偏移（相对基准 310）
             float y = 0.0; // 横向偏移（相对基准 640）
