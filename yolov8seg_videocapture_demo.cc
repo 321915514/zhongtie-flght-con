@@ -1175,6 +1175,8 @@ void run_calibration_sequence()
         }
         auto_ok_flag = auto_ok;
         auto_dx = dx; auto_dy = dy;
+        // 2026-12-31 用户定: 关掉自动校准, 只用手动值
+        dx = 0; dy = 0;
         // ===== 2026-12-30 用户定: 收到人工标注4点就直接用人工值(不改 MQTT 参数,不动降落) =====
         // 自动成功也开人工窗口: App 发来 aruco/manual 4点 -> 用4点重算并覆盖; 没收到 -> 沿用自动值
         if (!fail_bgr.empty())
@@ -1200,37 +1202,41 @@ void run_calibration_sequence()
                                       (long long)(now_ms() - g_manual_pts_ts.load()));
             } else {
                 publish_manual_request(img_id, "http://192.168.144.118:8080/frame.png", auto_json, _why);
-                rotating_logger->info("人工标注请求已发出 image_id={} 自动孔={} 取已到达标注点(5分钟内有效零等待)，否则最多等45s",
+                rotating_logger->info("人工标注请求已发出 image_id={} 自动孔={} 只用手动值: 一直等待人工标注(无超时)",
                                       img_id, auto_json);
             }
+            // 2026-12-31 用户定: 关掉自动校准, 只要手动值, 一直等待(不超时)
             std::vector<manual_annotation::ManualPoint> pts;
-            if (wait_manual_points(pts, MANUAL_WAIT_S)) {
-                manual_n = (int)pts.size();
-                rotating_logger->info("收到人工标注 {} 点", pts.size());
+            bool got_manual = false;
+            int wait_ticks = 0;
+            while (running && !got_manual) {
+                got_manual = wait_manual_points(pts, 0);
+                if (!got_manual) {
+                    usleep(200000);
+                    if (++wait_ticks % 25 == 0)
+                        rotating_logger->info("等待人工标注值... 已等 {}s (不超时)", wait_ticks / 5);
+                }
+            }
+            if (!got_manual) { std::remove("/home/cat/manual_flow/frame.png"); return; }
+            manual_n = (int)pts.size();
+            rotating_logger->info("收到人工标注 {} 点", pts.size());
+            {
                 cv::Point2f cen; float _dx = 0.f, _dy = 0.f; bool ok = false;
                 DepthDetectResult empty_auto;   // 只用人工点,不并自动残留
                 manual_annotation::merge_and_compute(empty_auto, pts, cam_fx, cam_fy,
                     fail_res.z, 786.0f, 560.0f, cen, _dx, _dy, ok);
                 if (ok) {
-                    int _odx = dx, _ody = dy;
-                    // 2026-12-31 用户定：人工标注结果与 App 同一套算法
-                    //   App: dx=(ST_REF_X-cx)*ST_SCALE, 固定 mm/px=0.8328 (11-06 标定口径)
                     (void)_dx; (void)_dy;
                     const float APP_ST_SCALE = 0.8328f;
                     dx = (int)std::lround((786.0f - cen.x) * APP_ST_SCALE);
                     dy = (int)std::lround((560.0f - cen.y) * APP_ST_SCALE);
                     manual_used = true;
-                    rotating_logger->info("人工点生效 dx={} dy={} (覆盖自动 {},{}) mode=manual pts={}", dx, dy, _odx, _ody, manual_n);
-                } else if (auto_ok) {
-                    manual_degraded = true;
-                    rotating_logger->error("人工标注合并失败(pts={})，沿用自动值 dx={} dy={}", manual_n, dx, dy);
+                    rotating_logger->info("人工点生效 dx={} dy={} (自动仅参考 {},{}) mode=manual pts={}", dx, dy, auto_dx, auto_dy, manual_n);
                 } else {
-                    rotating_logger->error("人工标注合并失败，dx/dy 置 0");
+                    manual_degraded = true;
+                    dx = 0; dy = 0;
+                    rotating_logger->error("人工标注合并失败(pts={})，dx/dy 置 0", manual_n);
                 }
-            } else if (auto_ok) {
-                rotating_logger->info("人工标注窗口超时(45s)，沿用自动值 dx={} dy={}", dx, dy);
-            } else {
-                rotating_logger->error("人工标注超时(45s)，dx/dy 置 0");
             }
             std::remove("/home/cat/manual_flow/frame.png");
 #else
