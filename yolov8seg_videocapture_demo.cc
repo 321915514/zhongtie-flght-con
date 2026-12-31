@@ -2099,7 +2099,7 @@ void ProcessDetection()
                 cv::Point2f aim = calculatePadCenter(top_centers); // 板心：4 孔均值 / 3 孔取对角线中点（2026-11-18）
                 er_center = aim;
                 y = aim.x - 660; // 横向偏移（2026-11-18 现场标定：660→640→650→660，本轮取 660）
-                x = aim.y - 370; // 纵向偏移（2026-11-18 现场标定：360→350→370，本轮取 370）
+                x = aim.y - 350; // 2026-12-31: 纵向基准 370 -> 350
 
                 // 横向 dy：三档阈值
                 bool dyMid = false, dxMid = false;
