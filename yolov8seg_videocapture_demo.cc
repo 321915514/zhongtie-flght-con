@@ -1143,8 +1143,12 @@ void run_calibration_sequence()
                     fail_res.z, 786.0f, 560.0f, cen, _dx, _dy, ok);
                 if (ok) {
                     int _odx = dx, _ody = dy;
-                    dx = (int)std::lround(_dx);
-                    dy = (int)std::lround(_dy);
+                    // 2026-12-31 用户定：人工标注结果与 App 同一套算法
+                    //   App: dx=(ST_REF_X-cx)*ST_SCALE, 固定 mm/px=0.8328 (11-06 标定口径)
+                    (void)_dx; (void)_dy;
+                    const float APP_ST_SCALE = 0.8328f;
+                    dx = (int)std::lround((786.0f - cen.x) * APP_ST_SCALE);
+                    dy = (int)std::lround((560.0f - cen.y) * APP_ST_SCALE);
                     manual_used = true;
                     rotating_logger->info("人工点生效 dx={} dy={} (覆盖自动 {},{}) mode=manual pts={}", dx, dy, _odx, _ody, manual_n);
                 } else if (auto_ok) {
