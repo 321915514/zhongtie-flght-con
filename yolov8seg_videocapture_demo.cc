@@ -498,6 +498,17 @@ static void pod_attitude_loop()
     }
 }
 
+static std::string pod_att_str()
+{
+    char b[96];
+    if (g_pod_att_ms.load() > 0 && now_ms() - g_pod_att_ms.load() < 3000)
+        snprintf(b, sizeof(b), " | 吊舱 yaw=%+.1f° pitch=%+.1f° roll=%+.1f°",
+                 g_pod_yaw10.load() / 10.0, g_pod_pitch10.load() / 10.0, g_pod_roll10.load() / 10.0);
+    else
+        snprintf(b, sizeof(b), " | 吊舱 无数据");
+    return std::string(b);
+}
+
 std::string g_mqtt_host = "127.0.0.1";             // config.json [mqtt].host
 int g_mqtt_port = 1883;                            // config.json [mqtt].port
 std::string g_mqtt_client_id = "drone-controller"; // config.json [mqtt].client_id
@@ -2222,14 +2233,14 @@ void ProcessDetection()
                     inv_cnt = 0;
                     last_reason = reason;
                     if (the_rect == nullptr)
-                        rotating_logger->warn("未纠偏 valid=0 原因=未检出板框(rect)");
+                        rotating_logger->warn("未纠偏 valid=0 原因=未检出板框(rect){}", pod_att_str().c_str());
                     else
-                        rotating_logger->warn("未纠偏 valid=0 原因=孔数不足 {}/4(至少 3 孔)", top_centers.size());
+                        rotating_logger->warn("未纠偏 valid=0 原因=孔数不足 {}/4(至少 3 孔){}", top_centers.size(), pod_att_str().c_str());
                 }
                 else if (++inv_cnt % 30 == 0)
                 {
-                    rotating_logger->warn("未纠偏持续 valid=0 原因={} 已 {} 帧",
-                                          the_rect == nullptr ? "未检出板框" : "孔数不足", inv_cnt);
+                    rotating_logger->warn("未纠偏持续 valid=0 原因={} 已 {} 帧{}",
+                                          the_rect == nullptr ? "未检出板框" : "孔数不足", inv_cnt, pod_att_str().c_str());
                 }
             }
         }
