@@ -1205,19 +1205,25 @@ void run_calibration_sequence()
                 rotating_logger->info("人工标注请求已发出 image_id={} 自动孔={} 只用手动值: 一直等待人工标注(无超时)",
                                       img_id, auto_json);
             }
-            // 2026-12-31 用户定: 关掉自动校准, 只要手动值, 一直等待(不超时)
+            // 2026-12-31 用户定: 关掉自动校准, 只要手动值; 等 120s 超时取消
+            const int MANUAL_WAIT_TICKS = 600;   // 600 * 200ms = 120s
             std::vector<manual_annotation::ManualPoint> pts;
             bool got_manual = false;
             int wait_ticks = 0;
-            while (running && !got_manual) {
+            while (running && !got_manual && wait_ticks < MANUAL_WAIT_TICKS) {
                 got_manual = wait_manual_points(pts, 0);
                 if (!got_manual) {
                     usleep(200000);
                     if (++wait_ticks % 25 == 0)
-                        rotating_logger->info("等待人工标注值... 已等 {}s (不超时)", wait_ticks / 5);
+                        rotating_logger->info("等待人工标注值... 已等 {}s (超时 {}s)", wait_ticks / 5, MANUAL_WAIT_TICKS / 5);
                 }
             }
-            if (!got_manual) { std::remove("/home/cat/manual_flow/frame.png"); return; }
+            if (!got_manual) {
+                rotating_logger->error("等待人工标注超时({}s)，本轮取消", MANUAL_WAIT_TICKS / 5);
+                publish_calib_status_xy(0, 0, 0, "等待人工标注超时(120s)");
+                std::remove("/home/cat/manual_flow/frame.png");
+                return;
+            }
             manual_n = (int)pts.size();
             rotating_logger->info("收到人工标注 {} 点", pts.size());
             {
