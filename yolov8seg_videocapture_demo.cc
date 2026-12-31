@@ -81,6 +81,9 @@ using json = nlohmann::json;
 #include <stdbool.h>
 #include <numeric>
 #include <cmath>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 // 深度相机（RGBD SDK）四孔检测 —— 集成
 #include "Mv3dRgbdApi.h"
 #include "Mv3dRgbdDefine.h"
@@ -437,6 +440,62 @@ static int64_t now_ms()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ===== 2026-12-31: SIYI A8 mini 云台姿态 (SDK CMD 0x0D, UDP 192.168.144.25:37260) =====
+static std::atomic<int> g_pod_yaw10{-32768}, g_pod_pitch10{-32768}, g_pod_roll10{-32768};
+static std::atomic<long long> g_pod_att_ms{0};
+static std::atomic<bool> g_pod_thread_run{true};
+
+static uint16_t siyi_crc16(const uint8_t* p, int n)
+{
+    uint16_t crc = 0;
+    for (int i = 0; i < n; ++i) {
+        crc ^= (uint16_t)p[i] << 8;
+        for (int b = 0; b < 8; ++b)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static void pod_attitude_poll()
+{
+    static int sock = -1;
+    if (sock < 0) {
+        sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) return;
+        struct timeval tv; tv.tv_sec = 0; tv.tv_usec = 300000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    struct sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(37260);
+    inet_pton(AF_INET, "192.168.144.25", &to.sin_addr);
+    uint8_t req[10] = {0x55,0x66,0x01,0x00,0x00,0x00,0x00,0x0D,0,0};
+    uint16_t c = siyi_crc16(req, 8);
+    req[8] = (uint8_t)(c & 0xFF);
+    req[9] = (uint8_t)(c >> 8);
+    if (sendto(sock, req, 10, 0, (struct sockaddr*)&to, sizeof(to)) != 10) return;
+    uint8_t buf[256];
+    int n = (int)recv(sock, buf, sizeof(buf), 0);
+    if (n < 20) return;
+    if (buf[0] != 0x55 || buf[1] != 0x66) return;
+    if (buf[7] != 0x0D) return;
+    int dlen = (int)buf[3] | ((int)buf[4] << 8);
+    if (dlen < 12 || n < 8 + dlen + 2) return;
+    auto rd16 = [&](int off) -> int16_t { return (int16_t)((uint16_t)buf[off] | ((uint16_t)buf[off+1] << 8)); };
+    g_pod_yaw10.store(rd16(8));
+    g_pod_pitch10.store(rd16(10));
+    g_pod_roll10.store(rd16(12));
+    g_pod_att_ms.store(now_ms());
+}
+
+static void pod_attitude_loop()
+{
+    while (g_pod_thread_run.load()) {
+        pod_attitude_poll();
+        usleep(400000);
+    }
 }
 
 std::string g_mqtt_host = "127.0.0.1";             // config.json [mqtt].host
@@ -1682,6 +1741,7 @@ void ProcessDetection()
     // 启动校准状态 1Hz 发布线程（独立于主循环，校准 sleep 期间也能持续发）
     g_status_run.store(true);
     g_status_thread = std::thread(status_publish_loop);
+    std::thread(pod_attitude_loop).detach();   // 2026-12-31: 吊舱姿态 2.5Hz 查询
     while (running)
     {
         // 处理 MQTT 指令（校准异步执行，不阻塞主循环；用原子 busy 标志而非 thread::joinable()，
@@ -2136,12 +2196,18 @@ void ProcessDetection()
                         else
                             snprintf(ang, sizeof(ang), "rect=%+.2f (仅%d孔,无geo4/pca4)",
                                      diag_rect_deg, (int)top_centers.size());
+                        char podbuf[80];
+                        if (g_pod_att_ms.load() > 0 && now_ms() - g_pod_att_ms.load() < 3000)
+                            snprintf(podbuf, sizeof(podbuf), " | 吊舱 yaw=%+.1f° pitch=%+.1f° roll=%+.1f°",
+                                     g_pod_yaw10.load() / 10.0, g_pod_pitch10.load() / 10.0, g_pod_roll10.load() / 10.0);
+                        else
+                            snprintf(podbuf, sizeof(podbuf), " | 吊舱 无数据");
                         rotating_logger->info(
-                            "纠偏 valid=1 孔={}/{} 框心=({},{}) conf={:.2f} | px=(纵{:+.1f},横{:+.1f}) | dx={:+.4f}m[{}] dy={:+.4f}m[{}] | 角 {} → send={:+.2f}°",
+                            "纠偏 valid=1 孔={}/{} 框心=({},{}) conf={:.2f} | px=(纵{:+.1f},横{:+.1f}) | dx={:+.4f}m[{}] dy={:+.4f}m[{}] | 角 {} → send={:+.2f}°{}",
                             (int)top_centers.size(), (int)holes.size(),
                             (int)((the_rect->x1 + the_rect->x2) / 2), (int)((the_rect->y1 + the_rect->y2) / 2),
                             the_rect->confidence,
-                            x, y, dx, bx, dy, by, ang, rotation * 57.2957795f);
+                            x, y, dx, bx, dy, by, ang, rotation * 57.2957795f, podbuf);
                     }
                 }
             }
