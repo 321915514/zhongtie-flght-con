@@ -2046,27 +2046,27 @@ void ProcessDetection()
                         if (send_v < -SEND_MAX) send_v = -SEND_MAX;
                     }
                     // ===== 闸门观测（2026-11-16，只打日志，不改发送值）=====
-                    // 镜像飞控 land_ctrl 阶段2 的判据：|rotation| < 3° 且持续 3s。
+                    // 镜像飞控 land_ctrl 阶段2 的判据：|rotation| < 3° 且持续 10s。
                     // 语义与飞控一致：只有"本帧有效且 |值|>=3°"才重置计时；其余时间墙钟照走
                     // （即有效帧稀疏时，中间的空档也算在保持时间内 —— 这正是飞控现在的行为）。
                     const float  GATE_TOL  = 3.0f * 3.14159265f / 180.0f;
-                    const double GATE_HOLD = 3.0;
+                    const double GATE_HOLD = 10.0;  // 2026-12-31: 与飞控 /root/land_control/config.json hover_stable_time=10.0 对齐(原写 3.0 只影响日志)
                     static double gate_t0  = 0.0;
                     static bool   gate_ok  = false;
                     static int    gate_cnt = 0;
                     if (gate_t0 == 0.0) gate_t0 = now_ang;
                     if (fabsf(send_v) >= GATE_TOL) {
                         if (gate_ok)
-                            rotating_logger->info("闸门 3°/3s: [NG]   破坏  当前={:+.2f}°", send_v * 57.2957795f);
+                            rotating_logger->info("闸门 3°/10s: [NG]   破坏  当前={:+.2f}°", send_v * 57.2957795f);
                         gate_t0 = now_ang;
                         gate_ok = false;
                     } else if (!gate_ok && (now_ang - gate_t0 >= GATE_HOLD)) {
                         gate_ok = true;
-                        rotating_logger->info("闸门 3°/3s: [OK]   满足  保持={:.1f}s  当前={:+.2f}°  ==> 飞控此刻会进下降",
+                        rotating_logger->info("闸门 3°/10s: [OK]   满足  保持={:.1f}s  当前={:+.2f}°  ==> 飞控此刻会进下降",
                             now_ang - gate_t0, send_v * 57.2957795f);
                     }
                     if ((++gate_cnt % 60) == 0) {          // 每 60 帧 ≈ 2s
-                        rotating_logger->info("闸门 3°/3s: {} 保持={:.1f}s  当前={:+.2f}°",
+                        rotating_logger->info("闸门 3°/10s: {} 保持={:.1f}s  当前={:+.2f}°",
                             gate_ok ? "[OK]" : "[..]", now_ang - gate_t0, send_v * 57.2957795f);
                     }
                     // 变化明显才记（>1°）、锁存时定期记、另有每 60 帧(≈2s)一条稳态采样
