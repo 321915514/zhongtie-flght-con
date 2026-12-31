@@ -165,9 +165,8 @@ bool merge_and_compute(const DepthDetectResult& auto_res,
         cs.push_back({ cv::Point2f((float)p.x, (float)p.y), (p.r > 0.0 ? (float)p.r : 90.0f) });
 
     dedup(cs);
-    if (!geom_check(cs)) return false;   // 形状校验；尺寸判据已取消(见 geom_check)
+    // 2026-12-31 用户定: 直接采信手动 4 点, 不做 geom_check(现场大小孔, 四点不是矩形)
     pick_rect4(cs);
-    if (!geom_check(cs)) return false;
 
     cv::Point2f cen;
     if (!compute_center(cs, cen)) return false;   // <3 圆 或 2 相邻
