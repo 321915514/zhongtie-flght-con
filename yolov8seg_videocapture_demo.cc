@@ -2105,14 +2105,12 @@ void ProcessDetection()
                 bool dyMid = false, dxMid = false;
                 if (abs(y) <= 10)                   dy = 0.01;
                 else if (abs(y) <= 50)              { dy = (y >= 0 ? dk1 : -dk1); dyMid = true; }
-                else if (abs(y) <= 400)             dy = (y >= 0 ? dk2 : -dk2);
-                else                                dy = 0.01;
+                else                                dy = (y >= 0 ? dk2 : -dk2);  // 2026-12-31: 去掉 >400 -> 0.01 兜底, >50 一律大档
 
                 // 纵向 dx：三档阈值（符号与横向相反，图像上偏为正）
                 if (abs(x) <= 10)                   dx = 0.01;
                 else if (abs(x) <= 50)              { dx = (x >= 0 ? -dk1 : dk1); dxMid = true; }
-                else if (abs(x) <= 400)             dx = (x >= 0 ? -dk2 : dk2);
-                else                                dx = 0.01;
+                else                                dx = (x >= 0 ? -dk2 : dk2);  // 2026-12-31: 去掉 >400 -> 0.01 兜底
 
                 // ===== 补偿（2026-11-10）：落在 0.05 档(±5cm)的那一轴 ×1.11 =====
                 // 触发：|dx| 或 |dy| 为 0.05（10~50px 档）；只乘出现 0.05 的那一轴；
