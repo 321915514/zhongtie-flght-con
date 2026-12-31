@@ -1720,7 +1720,7 @@ void ProcessDetection()
         if (contour_queue.pop(data, 0))
         {
             g_last_detect_ms.store(now_ms());
-            const float dk1 = 0.05f;
+            const float dk1 = 0.04f;  // 2026-12-31: 中档 0.05 -> 0.04
             const float dk2 = 0.15f;
             float x = 0.0; // 纵向偏移（相对基准 310）
             float y = 0.0; // 横向偏移（相对基准 640）
@@ -2126,8 +2126,8 @@ void ProcessDetection()
                     static int out_cnt = 0;
                     if (++out_cnt % 10 == 0)
                     {
-                        const char *bx = dxMid ? "中0.05" : (fabsf(dx) >= 0.14f ? "大0.15" : "死区0.01");
-                        const char *by = dyMid ? "中0.05" : (fabsf(dy) >= 0.14f ? "大0.15" : "死区0.01");
+                        const char *bx = dxMid ? "中0.04" : (fabsf(dx) >= 0.14f ? "大0.15" : "死区0.01");
+                        const char *by = dyMid ? "中0.04" : (fabsf(dy) >= 0.14f ? "大0.15" : "死区0.01");
                         char ang[128];
                         if (diag_has_geo)
                             snprintf(ang, sizeof(ang), "pca4=%+.2f rect=%+.2f geo4=%+.2f",
