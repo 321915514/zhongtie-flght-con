@@ -81,9 +81,10 @@ bool geom_check(const std::vector<Circle>& cs) {
     if (n == 2) {
         float dx = std::fabs(cs[0].c.x - cs[1].c.x), dy = std::fabs(cs[0].c.y - cs[1].c.y);
         if (!(dx > DIAGONAL_THRESHOLD_PX && dy > DIAGONAL_THRESHOLD_PX)) return false;
-        return far >= BOARD_DIAG_PX * 0.60f && far <= BOARD_DIAG_PX * 1.35f;
+        (void)far;   // 2026-12-31 取消尺寸范围判据
+        return true;
     }
-    if (far < BOARD_DIAG_PX * 0.60f) return false;
+    // 2026-12-31 用户定: 取消尺寸判据(far/w/h 只看相对形状, 不再卡绝对像素大小)
     if (n >= 4) {
         std::vector<Circle> g(cs.begin(), cs.begin() + 4);
         std::sort(g.begin(), g.end(), [](const Circle& a, const Circle& b) { return a.c.y < b.c.y; });
@@ -100,8 +101,7 @@ bool geom_check(const std::vector<Circle>& cs) {
         if (std::fabs(dL - dR) / mx > 0.22f) return false;
         if (std::fabs(d1 - d2) / mx > 0.22f) return false;
         float w = (dT + dB) * 0.5f, h = (dL + dR) * 0.5f;
-        if (w > BOARD_W_PX * 1.20f || w < BOARD_W_PX * 0.78f) return false;
-        if (h > BOARD_H_PX * 1.20f || h < BOARD_H_PX * 0.78f) return false;
+        // (2026-12-31 取消) w/h 的 BOARD_W/H_PX 范围判据
         float side2 = w * w + h * h;
         if (std::fabs(d1 * d1 - side2) / side2 > 0.25f) return false;
     }
@@ -165,7 +165,7 @@ bool merge_and_compute(const DepthDetectResult& auto_res,
         cs.push_back({ cv::Point2f((float)p.x, (float)p.y), (p.r > 0.0 ? (float)p.r : 90.0f) });
 
     dedup(cs);
-    if (!geom_check(cs)) return false;   // 几何不符 → 判无效（主程序会记录/兜底）
+    if (!geom_check(cs)) return false;   // 形状校验；尺寸判据已取消(见 geom_check)
     pick_rect4(cs);
     if (!geom_check(cs)) return false;
 

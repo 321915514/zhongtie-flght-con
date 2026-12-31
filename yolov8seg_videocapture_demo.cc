@@ -1241,7 +1241,34 @@ void run_calibration_sequence()
                 } else {
                     manual_degraded = true;
                     dx = 0; dy = 0;
-                    rotating_logger->error("人工标注合并失败(pts={})，dx/dy 置 0", manual_n);
+                    // 2026-12-31 诊断: 打出人工点坐标 + 关键几何量, 看 geom_check 哪条不过
+                    char pb[400]; pb[0] = 0;
+                    for (size_t i = 0; i < pts.size(); ++i) {
+                        char b[48]; snprintf(b, sizeof(b), " (%.0f,%.0f,r%.0f)", pts[i].x, pts[i].y, pts[i].r);
+                        strncat(pb, b, sizeof(pb) - strlen(pb) - 1);
+                    }
+                    float far = 0;
+                    for (size_t i = 0; i < pts.size(); ++i)
+                        for (size_t j = i + 1; j < pts.size(); ++j)
+                            far = std::max(far, (float)std::hypot(pts[i].x - pts[j].x, pts[i].y - pts[j].y));
+                    float w = 0, h = 0, d1 = 0, d2 = 0;
+                    if (pts.size() >= 4) {
+                        std::vector<manual_annotation::ManualPoint> g(pts.begin(), pts.begin() + 4);
+                        std::sort(g.begin(), g.end(), [](const manual_annotation::ManualPoint& a, const manual_annotation::ManualPoint& b) { return a.y < b.y; });
+                        const auto& p0 = g[0]; const auto& p1 = g[1]; const auto& p2 = g[2]; const auto& p3 = g[3];
+                        const manual_annotation::ManualPoint& TL = (p0.x < p1.x) ? p0 : p1;
+                        const manual_annotation::ManualPoint& TR = (p0.x < p1.x) ? p1 : p0;
+                        const manual_annotation::ManualPoint& BL = (p2.x < p3.x) ? p2 : p3;
+                        const manual_annotation::ManualPoint& BR = (p2.x < p3.x) ? p3 : p2;
+                        auto dist = [](const manual_annotation::ManualPoint& a, const manual_annotation::ManualPoint& b) {
+                            return (float)std::hypot(a.x - b.x, a.y - b.y);
+                        };
+                        float dT = dist(TL, TR), dB = dist(BL, BR), dL = dist(TL, BL), dR = dist(TR, BR);
+                        d1 = dist(TL, BR); d2 = dist(TR, BL);
+                        w = (dT + dB) * 0.5f; h = (dL + dR) * 0.5f;
+                    }
+                    rotating_logger->error("人工标注合并失败(pts={})，dx/dy 置 0 | 点={} | far={:.0f} w={:.0f} h={:.0f} d1={:.0f} d2={:.0f}",
+                        manual_n, pb, far, w, h, d1, d2);
                 }
             }
             std::remove("/home/cat/manual_flow/frame.png");
