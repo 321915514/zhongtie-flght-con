@@ -93,6 +93,8 @@ std::mutex g_rgbd_capture_mtx;   // 串行化深度相机取帧(二次校准 vs 
 /*-------------------------------------------
   深度相机四孔检测：懒初始化 + 一次性取图，返回 dx/dy(mm)
 -------------------------------------------*/
+// 2026-12-30: get_depth_offset 定义在 rotating_logger 之前,前置声明以便打日志
+extern std::shared_ptr<spdlog::logger> rotating_logger;
 static bool get_depth_offset(float& out_dx, float& out_dy, cv::Mat* out_rgb = nullptr, DepthDetectResult* out_res = nullptr, float* out_fx = nullptr, float* out_fy = nullptr) {
     static void* s_handle = nullptr;
     static float s_fx = 0.f, s_fy = 0.f;
@@ -103,14 +105,14 @@ static bool get_depth_offset(float& out_dx, float& out_dy, cv::Mat* out_rgb = nu
     std::lock_guard<std::mutex> _cam_lk(g_rgbd_capture_mtx);
 
     if (!s_inited) {
-        if (MV3D_RGBD_Initialize() != 0) return false;
+        if (MV3D_RGBD_Initialize() != 0) { rotating_logger->error("[相机] Initialize 失败"); return false; }
         unsigned int nDev = 0;
-        if (MV3D_RGBD_GetDeviceNumber(DeviceType_Ethernet | DeviceType_USB, &nDev) != 0 || nDev == 0) return false;
+        if (MV3D_RGBD_GetDeviceNumber(DeviceType_Ethernet | DeviceType_USB, &nDev) != 0 || nDev == 0) { rotating_logger->error("[相机] 枚举失败或设备数=0 (nDev={})", nDev); return false; }
         std::vector<MV3D_RGBD_DEVICE_INFO> devs(nDev);
-        if (MV3D_RGBD_GetDeviceList(DeviceType_Ethernet | DeviceType_USB, &devs[0], nDev, &nDev) != 0) return false;
-        if (MV3D_RGBD_OpenDevice(&s_handle, &devs[0]) != 0) return false;
+        if (MV3D_RGBD_GetDeviceList(DeviceType_Ethernet | DeviceType_USB, &devs[0], nDev, &nDev) != 0) { rotating_logger->error("[相机] GetDeviceList 失败"); return false; }
+        if (MV3D_RGBD_OpenDevice(&s_handle, &devs[0]) != 0) { rotating_logger->error("[相机] OpenDevice 失败(被占用?)"); return false; }
         MV3D_RGBD_CAMERA_PARAM cp;
-        if (MV3D_RGBD_GetCameraParam(s_handle, &cp) != 0) return false;
+        if (MV3D_RGBD_GetCameraParam(s_handle, &cp) != 0) { rotating_logger->error("[相机] GetCameraParam 失败"); return false; }
         s_fx = cp.stRgbCalibInfo.stIntrinsic.fData[0];
         s_fy = cp.stRgbCalibInfo.stIntrinsic.fData[4];
         s_W = cp.stRgbCalibInfo.nWidth;
@@ -118,11 +120,16 @@ static bool get_depth_offset(float& out_dx, float& out_dy, cv::Mat* out_rgb = nu
         s_inited = true;
     }
 
-    if (MV3D_RGBD_Start(s_handle) != 0) return false;
+    if (MV3D_RGBD_Start(s_handle) != 0) { rotating_logger->error("[相机] Start 失败"); MV3D_RGBD_Stop(s_handle); return false; }
     MV3D_RGBD_FRAME_DATA fd;
     memset(&fd, 0, sizeof(fd));
     bool ok = false;
-    if (MV3D_RGBD_FetchFrame(s_handle, &fd, 3000) == 0) {
+    if (MV3D_RGBD_FetchFrame(s_handle, &fd, 3000) != 0) {
+        rotating_logger->error("[相机] FetchFrame 超时(3s)");
+        MV3D_RGBD_Stop(s_handle);
+        return false;
+    }
+    if (true) {
         cv::Mat rgb, depth;
         for (int i = 0; i < (int)fd.nImageCount; ++i) {
             const MV3D_RGBD_IMAGE_DATA& im = fd.stImageData[i];
@@ -135,8 +142,15 @@ static bool get_depth_offset(float& out_dx, float& out_dy, cv::Mat* out_rgb = nu
                 depth = cv::Mat(im.nHeight, im.nWidth, CV_16UC1, (void*)im.pData).clone();
             }
         }
+        if (rgb.empty() || depth.empty()) {
+            rotating_logger->error("[相机] 帧不完整 rgb={} depth={} nImage={}",
+                rgb.empty() ? "空" : "有", depth.empty() ? "空" : "有", (int)fd.nImageCount);
+        }
         if (!rgb.empty() && !depth.empty()) {
             DepthDetectResult r = detect_4holes(rgb, depth, s_fx, s_fy, s_W, s_H);
+            rotating_logger->info("[诊断-板端检测] n_holes={} valid={} center=({:.1f},{:.1f}) z={:.1f} fx={:.2f} fy={:.2f} zfx={:.4f} zfy={:.4f} dx={:.2f} dy={:.2f} min_cov={:.2f}",
+                r.n_holes, r.valid, r.center_px.x, r.center_px.y, r.z, s_fx, s_fy,
+                (s_fx>0.0f?r.z/s_fx:0.0f), (s_fy>0.0f?r.z/s_fy:0.0f), r.dx, r.dy, r.min_cov);
             if (out_rgb) *out_rgb = rgb;
             if (out_res) *out_res = r;
             if (out_fx) *out_fx = s_fx;
@@ -198,7 +212,7 @@ static std::shared_ptr<spdlog::logger> _s_create_logger() {
         return spdlog::stderr_color_mt("rotating_logger");
     }
 }
-auto rotating_logger = _s_create_logger();
+std::shared_ptr<spdlog::logger> rotating_logger = _s_create_logger();
 
 class DroneController
 {
@@ -408,6 +422,9 @@ std::mutex g_manual_mtx;
 std::condition_variable g_manual_cv;
 std::vector<manual_annotation::ManualPoint> g_manual_pts;
 bool g_manual_ready = false;
+std::atomic<long long> g_manual_pts_ts{0};   // 2026-12-30: 人工标注点到达时刻(ms)
+static const long long MANUAL_PTS_TTL_MS = 300000;  // 2026-12-31: 15s -> 5min 兜底
+static const int MANUAL_WAIT_S = 45;  // 2026-12-30: B 唤醒式给人标注的时间；已到点则零等待提前返回  // 点只在 15s 内有效，避免误用上一轮旧点
 #endif
 
 // MQTT 断线自愈 watchdog（2026-08-21 加固：时钟跳变/网络抖动导致自动重连失效时强制恢复）
@@ -686,11 +703,16 @@ void publish_calib_status(int status)
 // 2026-11-13: 二次校准（遥控器发 aruco/stop{cmd:calibrate} 触发）检测到的 dx/dy 一并回发，
 // 遥控器据此在结果区显示「自动校准 dx/dy」；status=0+reason 时提示「自动校准失败，需手动」。
 // 只走校准通道(aruco/calibrate/status)，不碰 aruco/detection(降落 30Hz) 与飞控链路。
-void publish_calib_status_xy(int status, int dx, int dy, const char *reason = nullptr)
+void publish_calib_status_xy(int status, int dx, int dy, const char *reason = nullptr,
+                             const char *mode = nullptr, int auto_dx = 0, int auto_dy = 0, int pts = 0)
 {
     g_calib_state.store(status);
     json j{{"status", status}, {"dx", dx}, {"dy", dy}};
     if (reason != nullptr && reason[0] != ' ') j["reason"] = reason;
+    // 2026-12-31: 双值对比/路径来源
+    if (mode != nullptr && mode[0] != ' ') j["mode"] = mode;
+    if (mode != nullptr && std::string(mode) == "manual") { j["auto_dx"] = auto_dx; j["auto_dy"] = auto_dy; }
+    if (pts > 0) j["pts"] = pts;
     publish_json(TOPIC_CALIB_STATUS, j, 1, false);
 }
 
@@ -705,14 +727,35 @@ void publish_manual_request(const std::string& image_id, const std::string& imag
 }
 
 // 等待遥控器回传人工标注点（aruco/manual），超时返回 false
+// 2026-12-30: 已有新鲜人工点时不再发 manual/request（否则遥控器会误弹「自动校准失败」）
+bool manual_has_pending()
+{
+    std::lock_guard<std::mutex> lk(g_manual_mtx);
+    return g_manual_ready && (now_ms() - g_manual_pts_ts.load() <= MANUAL_PTS_TTL_MS);
+}
+
 bool wait_manual_points(std::vector<manual_annotation::ManualPoint>& pts, int timeout_s)
 {
     std::unique_lock<std::mutex> lk(g_manual_mtx);
+    // 2026-12-30 用户定：去掉 90s 等待窗口。
+    //  只接受「已到达且在 15s 内」的标注点(遥控器先发 aruco/manual 再发 aruco/stop)；
+    //  没有新鲜点 -> timeout_s<=0 时立即返回 false，板端直接用自动值，不再空等。
+    const bool fresh = g_manual_ready && (now_ms() - g_manual_pts_ts.load() <= MANUAL_PTS_TTL_MS);
+    if (!fresh) {
+        g_manual_ready = false;
+        g_manual_pts.clear();
+        if (timeout_s <= 0) return false;
+        if (!g_manual_cv.wait_for(lk, std::chrono::seconds(timeout_s), [] { return g_manual_ready; }))
+            return false;
+        if (!g_manual_ready || (now_ms() - g_manual_pts_ts.load() > MANUAL_PTS_TTL_MS)) return false;
+    } else {
+        rotating_logger->info("命中已到达的人工标注点(年龄 {}ms)，零等待采用",
+                              (long long)(now_ms() - g_manual_pts_ts.load()));
+    }
+    pts = g_manual_pts;
     g_manual_ready = false;
     g_manual_pts.clear();
-    if (!g_manual_cv.wait_for(lk, std::chrono::seconds(timeout_s), [] { return g_manual_ready; }))
-        return false;
-    pts = g_manual_pts;
+    g_manual_pts_ts.store(0);
     return !pts.empty();
 }
 #endif
@@ -811,12 +854,31 @@ void on_mqtt_message(struct mosquitto * /*mosq*/, void * /*obj*/, const struct m
 #ifdef ENABLE_MANUAL_ANNOTATION
         else if (topic == TOPIC_MANUAL_RESP)
         {
+            // 2026-12-31: points:[] = 解除挂载(App 清空标注时发)
+            {
+                bool _disarm = false;
+                try {
+                    auto _j = nlohmann::json::parse(payload);
+                    if (_j.contains("points") && _j["points"].is_array() && _j["points"].empty()) _disarm = true;
+                } catch (const std::exception &) {}
+                if (_disarm) {
+                    std::lock_guard<std::mutex> lk(g_manual_mtx);
+                    g_manual_pts.clear();
+                    g_manual_ready = false;
+                    g_manual_pts_ts.store(0);
+                    rotating_logger->info("收到 points:[] → 解除人工标注挂载(armed=false)");
+                    g_manual_cv.notify_all();
+                    return;
+                }
+            }
             std::vector<manual_annotation::ManualPoint> pts;
             std::string err;
             if (manual_annotation::parse_annotation_json(payload, pts, err)) {
                 std::lock_guard<std::mutex> lk(g_manual_mtx);
                 g_manual_pts = pts;
                 g_manual_ready = true;
+                g_manual_pts_ts.store(now_ms());
+                rotating_logger->info("人工标注已挂载 pts={} (5分钟内有效,消费即清)", pts.size());
             } else {
                 rotating_logger->warn("人工标注解析失败: {}", err);
             }
@@ -1019,24 +1081,40 @@ void run_calibration_sequence()
     // 恢复取图逻辑时把 TEMP_FORCE_CALIB 改为 false 即可。
     const bool TEMP_FORCE_CALIB = true;
     int dx = 0, dy = 0;
+    // 2026-12-31: 双值对比 + 降级标记
+    int auto_dx = 0, auto_dy = 0;
+    bool auto_ok_flag = false, manual_used = false, manual_degraded = false;
+    int manual_n = 0;
     {
         float _fdx = 0.f, _fdy = 0.f;
         cv::Mat fail_bgr;
         DepthDetectResult fail_res;
         float cam_fx = 0.f, cam_fy = 0.f;
-        if (get_depth_offset(_fdx, _fdy, &fail_bgr, &fail_res, &cam_fx, &cam_fy)) {
+        bool auto_ok = get_depth_offset(_fdx, _fdy, &fail_bgr, &fail_res, &cam_fx, &cam_fy);
+        if (auto_ok) {
             dx = (int)std::lround(_fdx);
             dy = (int)std::lround(_fdy);
-            rotating_logger->info("深度相机纠偏真值 dx={} dy={}", dx, dy);
+            rotating_logger->info("深度相机自动值 dx={} dy={}", dx, dy);
         } else if (fail_bgr.empty()) {
-            rotating_logger->error("深度相机检测失败且无帧，dx/dy 置 0");
+            rotating_logger->error("深度相机检测失败且无帧,终止本次校准(不再空转机械)");
+            publish_calib_status_xy(0, 0, 0, "深度相机无帧");
+            g_calib_req.store(false);
+            return;
         } else {
-            // ===== 人工标注回流：存帧 → 通知遥控器 → 等标注 → 合并计算 =====
+            rotating_logger->error("深度相机自动检测失败(n={})", fail_res.n_holes);
+        }
+        auto_ok_flag = auto_ok;
+        auto_dx = dx; auto_dy = dy;
+        // ===== 2026-12-30 用户定: 收到人工标注4点就直接用人工值(不改 MQTT 参数,不动降落) =====
+        // 自动成功也开人工窗口: App 发来 aruco/manual 4点 -> 用4点重算并覆盖; 没收到 -> 沿用自动值
+        if (!fail_bgr.empty())
+        {
 #ifdef ENABLE_MANUAL_ANNOTATION
-            rotating_logger->error("深度相机检测失败(n={})，进入人工标注流程", fail_res.n_holes);
+            const char *_why = auto_ok ? "manual_first" : "holes<3";
+            rotating_logger->info("进入人工标注窗口 自动成功={} 原因={}", auto_ok ? "是" : "否", _why);
             std::string png = manual_annotation::save_failure_frame(fail_bgr, "/home/cat/mv3d_out");
-            manual_annotation::prune_archive("/home/cat/mv3d_out", 20);   // 只保留最近 20 张归档帧
-            cv::imwrite("/home/cat/manual_flow/frame.png", fail_bgr);   // 同步给 8080 标注服务
+            manual_annotation::prune_archive("/home/cat/mv3d_out", 20);
+            cv::imwrite("/home/cat/manual_flow/frame.png", fail_bgr);
             std::string auto_json = "[";
             for (size_t i = 0; i < fail_res.centers.size(); ++i) {
                 if (i) auto_json += ",";
@@ -1047,34 +1125,43 @@ void run_calibration_sequence()
             }
             auto_json += "]";
             std::string img_id = "manual_" + std::to_string(now_ms());
-            publish_manual_request(img_id,
-                                   "http://192.168.144.118:8080/frame.png", auto_json, "holes<3");
-            rotating_logger->info("人工标注请求已发出 image_id={} 自动孔={} 原因=holes<3，等遥控器回传(最长 90s)",
-                                  img_id, auto_json);
+            if (manual_has_pending()) {
+                rotating_logger->info("已有人工标注点待用(年龄 {}ms)，跳过 manual/request",
+                                      (long long)(now_ms() - g_manual_pts_ts.load()));
+            } else {
+                publish_manual_request(img_id, "http://192.168.144.118:8080/frame.png", auto_json, _why);
+                rotating_logger->info("人工标注请求已发出 image_id={} 自动孔={} 取已到达标注点(5分钟内有效零等待)，否则最多等45s",
+                                      img_id, auto_json);
+            }
             std::vector<manual_annotation::ManualPoint> pts;
-            if (wait_manual_points(pts, 90)) {
+            if (wait_manual_points(pts, MANUAL_WAIT_S)) {
+                manual_n = (int)pts.size();
                 rotating_logger->info("收到人工标注 {} 点", pts.size());
                 cv::Point2f cen; float _dx = 0.f, _dy = 0.f; bool ok = false;
-                manual_annotation::merge_and_compute(fail_res, pts, cam_fx, cam_fy,
-                    fail_res.z, 784.4f, 559.1f, cen, _dx, _dy, ok);
+                DepthDetectResult empty_auto;   // 只用人工点,不并自动残留
+                manual_annotation::merge_and_compute(empty_auto, pts, cam_fx, cam_fy,
+                    fail_res.z, 786.0f, 560.0f, cen, _dx, _dy, ok);
                 if (ok) {
+                    int _odx = dx, _ody = dy;
                     dx = (int)std::lround(_dx);
                     dy = (int)std::lround(_dy);
-                    rotating_logger->info("人工标注纠偏值 dx={} dy={}", dx, dy);
+                    manual_used = true;
+                    rotating_logger->info("人工点生效 dx={} dy={} (覆盖自动 {},{}) mode=manual pts={}", dx, dy, _odx, _ody, manual_n);
+                } else if (auto_ok) {
+                    manual_degraded = true;
+                    rotating_logger->error("人工标注合并失败(pts={})，沿用自动值 dx={} dy={}", manual_n, dx, dy);
                 } else {
                     rotating_logger->error("人工标注合并失败，dx/dy 置 0");
                 }
+            } else if (auto_ok) {
+                rotating_logger->info("人工标注窗口超时(45s)，沿用自动值 dx={} dy={}", dx, dy);
             } else {
-                rotating_logger->error("人工标注超时(90s)，dx/dy 置 0");
+                rotating_logger->error("人工标注超时(45s)，dx/dy 置 0");
             }
-            // 标注流程结束（成功/超时）→ 删除服务用临时帧，避免下一次打开看到旧图；
-            // 归档帧 /home/cat/mv3d_out/manual_<ts>.png 保留（排查用）
             std::remove("/home/cat/manual_flow/frame.png");
 #else
-            // 精简生产版：未编译人工标注模块，检测失败直接置 0（飞控心跳不停）
-            rotating_logger->error("深度相机检测失败(n={})，人工标注模块未启用，dx/dy 置 0",
-                                   fail_res.n_holes);
-            dx = 0; dy = 0;
+            rotating_logger->error("人工标注模块未编译(ENABLE_MANUAL_ANNOTATION=OFF)");
+            if (!auto_ok) { dx = 0; dy = 0; }
 #endif
         }
     }
@@ -1086,7 +1173,10 @@ void run_calibration_sequence()
                           TEMP_FORCE_CALIB ? "TEMP_FORCE_CALIB(直接用深度相机值,跳过 gao.jpg/人工标注)" : "gao.jpg 自动识别+人工回流",
                           dx, dy);
     // 检测值回传（status=1 纠偏中 + dx/dy），遥控器显示「自动校准 dx/dy」
-    publish_calib_status_xy(1, dx, dy);
+    const char* _mode = manual_used ? "manual"
+                       : (manual_degraded ? "auto_degraded" : (auto_ok_flag ? "auto" : "auto_degraded"));
+    publish_calib_status_xy(1, dx, dy, nullptr, _mode, auto_dx, auto_dy, manual_n);
+    rotating_logger->info("校准结果 mode={} dx={} dy={} | 自动参考 {}/{} | 人工点={}", _mode, dx, dy, auto_dx, auto_dy, manual_n);
     if (!TEMP_FORCE_CALIB)
     {
         contour_queue.clear();        // 丢弃校准前旧帧
@@ -1173,7 +1263,7 @@ void run_calibration_sequence()
             rotating_logger->info("二次校准: 移动等待结束 耗时={}s，发布 status=2", sec);
         }
         // 移动到位：发布纠偏完成状态 2，等待 aruco/reset 指令（此时 complete 保持 0）
-        publish_calib_status_xy(2, dx, dy); // 2=纠偏完成（移动到位）+ 本次检测值
+        publish_calib_status_xy(2, dx, dy, nullptr, _mode, auto_dx, auto_dy, manual_n); // 2=纠偏完成（移动到位）+ 本次检测值
         rotating_logger->info("移动到位，等待 aruco/reset 指令...");
         // 等待收到 aruco/reset 消息（on_mqtt_message 置 g_reset_req）
         while (!g_reset_req.load() && running)
@@ -1487,6 +1577,31 @@ cv::Point2f calculateMeanPoint(const std::vector<cv::Point2f>& points) {
     return cv::Point2f(sum_x / n, sum_y / n);
 }
 
+// 板心（dx/dy 的测量点）——2026-11-18 新增
+// 四孔：四孔均值 = 板心（孔阵对称于板心）。
+// 三孔：直接取三点均值会**偏向已检到的那三个孔**，位移量 = 1/4 × 缺失孔到质心的距离。
+//       实测同一姿态 4/4 → 3/3 时，纵跳 76 px、横跳 46 px（≈89 px ≈ 0.17 m，直接进"大0.15"档），
+//       而"哪个孔被机身/起落架挡住"随航向变化 → **机头换个方向 dx/dy 就不准**。
+//       修正：矩形孔阵的 3 个角，最远的两点必是对角线，对角线的中点就是板心 —— 与孔数、朝向无关。
+cv::Point2f calculatePadCenter(const std::vector<cv::Point2f>& points) {
+    const int n = (int)points.size();
+    if (n == 3) {
+        int bi = 0, bj = 1;
+        float best = -1.0f;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 3; ++j) {
+                const float dx = points[i].x - points[j].x;
+                const float dy = points[i].y - points[j].y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 > best) { best = d2; bi = i; bj = j; }
+            }
+        }
+        return cv::Point2f(0.5f * (points[bi].x + points[bj].x),
+                           0.5f * (points[bi].y + points[bj].y));
+    }
+    return calculateMeanPoint(points);   // 4 孔及以上：均值即板心
+}
+
 // 消息处理线程函数
 // 校准状态/复位应答 1Hz 发布线程：主循环任意时刻（含校准序列 sleep(180) 期间）都保持每秒更新
 void status_publish_loop()
@@ -1673,6 +1788,8 @@ void ProcessDetection()
                 // 诊断汇总用：rotation 三路对照值（pca4/rect/geo4），供下面「纠偏」单行打印
                 float diag_rect_deg = 0.f, diag_geo_deg = 0.f, diag_pca_deg = 0.f;
                 bool diag_has_geo = false;
+                float diag_bias_deg = 0.f;
+                bool  diag_bias_used = false;
                 // 逐步收敛（2026-11-11）：rotation 限幅 ±10° + 死区 1°
                 // 飞控 yaw_rate_sp = 0.8*rotation（角速度），限幅后角速度≤8°/s，避免过冲；
                 // 真实偏角减小 -> rotation 减小 -> 角速度减小，逐步收敛；<1° 报 0（只滤噪声，保留 1~3° 继续纠正）。
@@ -1712,6 +1829,10 @@ void ProcessDetection()
                             sum += wrap45(atan2f(q.y - p.y, q.x - p.x));
                         }
                         geo4 = sum * 0.25f;
+                        // 2026-11-16：45° 边界保护（rect 那条路 2026-11-10 已有，geo4 之前漏了）
+                        // 四孔几何在 ±45° 附近同样会因噪声在 +45/-45 间翻，飞控看到方向来回反
+                        const float NEAR45 = 0.7853981634f - 0.0523599f;   // 42°
+                        if (fabsf(geo4) >= NEAR45) geo4 = 0.7853981634f;   // 统一固定 +45°
                         rot = geo4;
                         has_geo = true;
                         // ③ PCA 主轴（仅作对照参考）
@@ -1722,6 +1843,57 @@ void ProcessDetection()
                         }
                         pca4 = wrap45(0.5f * atan2f(2.0f * sxy, sxx - syy));
                     }
+                    // ===== 三孔回退偏置补偿（2026-11-16）=====
+                    // 四孔 geo4 与 rect 之间是固定系统差（现场实测 rect 多报 1.8~4.3°）。
+                    // 三孔时若直接用 rect，4 孔↔3 孔切换瞬间会凭空出现 4~16° 的跳变，
+                    // 飞控 3° 闸门会被判越线（实测帧间 |Δsend| 最大 16°）。
+                    // 做法：四孔时学 diff = geo4 - rect（EMA 0.15，限幅 ±15° 防错配），
+                    //       三孔时用 rect + diff 修正；超过 60s 没更新则不补偿（视角可能已变）。
+                    static float  bias_rad = 0.f;
+                    static double bias_t   = 0.0;
+                    static bool   bias_ok  = false;
+                    const double  now_ang  = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (has_geo) {
+                        const float diff = wrap45(geo4 - rect_rot);
+                        if (fabsf(diff) < 15.0f * 3.14159265f / 180.0f) {
+                            bias_rad = bias_ok ? (bias_rad + 0.15f * (diff - bias_rad)) : diff;
+                            bias_t = now_ang;
+                            bias_ok = true;
+                        }
+                    } else if (bias_ok && (now_ang - bias_t) < 60.0) {
+                        rot = rect_rot + bias_rad;
+                        diag_bias_deg = bias_rad * 57.2957795f;
+                        diag_bias_used = true;
+                    }
+                    // ===== 零点偏置（2026-11-18）=====
+                    // 现场实测：机身与平台平行时，三路角度一致读 -2.95°~-3.00° → 相机/算法零点偏置。
+                    // 飞控把 send=0 当"已对准"，不扣这一项就必然停在真值 ±3° 上（再叠加 1.2° 死区，
+                    // 实测落地残差 4.0~4.3°，与 2026-11-18 四个架次一致）。
+                    // 运行时可调：yaw_offset.txt 里写一个数（单位=度，语义=平行时的读数），每秒重读一次；
+                    // 文件缺失/非法/超 ±45° 则沿用当前值。调整不需要重编，改文件 1 秒内生效。
+                    static const char *YAW_OFF_FILE = "/home/cat/Flght_con/flght_control/yaw_offset.txt";
+                    static float  yaw_off_rad = -2.95f * 3.14159265f / 180.0f;
+                    static double yaw_off_t   = 0.0;
+                    static bool   yaw_off_seen = false;
+                    if (now_ang - yaw_off_t > 1.0) {
+                        yaw_off_t = now_ang;
+                        FILE *yof = fopen(YAW_OFF_FILE, "r");
+                        if (yof) {
+                            float d = -999.0f;
+                            if (fscanf(yof, "%f", &d) == 1 && fabsf(d) < 45.0f) {
+                                const float nr = d * 3.14159265f / 180.0f;
+                                if (!yaw_off_seen || fabsf(nr - yaw_off_rad) > 1e-6f)
+                                    rotating_logger->info("零点偏置 ={:+.2f}°（平行时读数；send 中已扣除）", d);
+                                yaw_off_rad = nr;
+                                yaw_off_seen = true;
+                            } else {
+                                rotating_logger->warn("零点偏置 文件非法忽略: {}", YAW_OFF_FILE);
+                            }
+                            fclose(yof);
+                        }
+                    }
+                    rot -= yaw_off_rad;
                     // ===== 限速 + 阻尼（板端，不改飞控）=====
                     // 飞控：yaw_rate = 0.8 * rotation（纯P、无阻尼、链路延迟0.2~0.5s）→ 必过冲摆振
                     // 板端对策：
@@ -1729,10 +1901,19 @@ void ProcessDetection()
                     //   ② 阻尼：send = rot - KD*(rot - rot_prev)
                     //      角度在快速变化（正在冲过头）时，差值方向相反，等于提前踩刹车
                     const float SEND_MAX = 8.0f * 3.14159265f / 180.0f;   // 大角度限速：发值封顶 8°（角速度≤6.4°/s，防转头）
-                    const float DEAD     = 0.5f * 3.14159265f / 180.0f;   // 死区：偏角<0.5° 不修（发0，防抖动）
-                    const float KD       = 0.20f;                          // 阻尼系数
+                    // 2026-11-16 改：死区 0.5°→1.2°。稳态目标改成 1.2~2.0°，离飞控 3° 红线留 ~1° 余量；
+                    // 0.5° 太小，系统会在 0.5° 附近继续微调，反而被量化噪声反复骗出 0/真值翻转
+                    const float DEAD     = 1.2f * 3.14159265f / 180.0f;   // 死区：偏角<1.2° 不修（发0）
+                    const float KD       = 0.20f;                          // 阻尼系数（作用在"每 30ms 增量"上）
                     const float LAT_S    = 0.25f;                          // 飞控链路延迟(s)
-                    const float TOL      = 1.5f * 3.14159265f / 180.0f;    // 锁存门槛 1.5°（3°→1.5°：转头在1.5~3°时不缩水，回修更快）
+                    // 2026-11-16 新增：刹车/不往回修的最小适用角。低于这个角一律走 PD，保证输出连续
+                    // —— 否则"发 0 / 发真值"交替，飞控窗口极差就等于偏角本身
+                    const float BRAKE_MIN= 3.0f * 3.14159265f / 180.0f;
+                    // 2026-11-16 新增：刹车还必须"真的在动"。5 帧斜率把假速度压到 1°/s 量级后，
+                    // 静止时这点噪声仍会让"正在远离 0"判定成立 → 永远发 0、永远不纠。
+                    // 实测 3 孔测量的正常波动会算成 2~3°/s，取 6°/s：只有手甩/快速转头才刹车
+                    const float BRAKE_W  = 6.0f * 3.14159265f / 180.0f;   // rad/s
+                    const float TOL      = 2.0f * 3.14159265f / 180.0f;    // 锁存门槛 2.0°（与稳态目标对齐）
                     const float LOCK_LIM = 2.0f * 3.14159265f / 180.0f;    // 锁存后发送上限 2.0°
                     const float LOCK_GAIN= 1.20f;                          // 锁存后 1.2×（比例减速：偏角越小发得越小；轻微放大只为克服摩擦）
                     const float UNLOCK   = 2.5f * 3.14159265f / 180.0f;    // 解锁 2.5°（迟滞：锁<1.5%，解>2.5%，中间保持不抖）
@@ -1767,13 +1948,52 @@ void ProcessDetection()
                         rot_jump_init = true;
                     }
 
-                    float d_rot = rot - rot_prev;
+                    // ===== 差分改多帧斜率（2026-11-16）=====
+                    // 原实现 d_rot = rot - rot_prev（单帧差分）有个致命问题：三孔 rect 的角度分辨率是 0.61°，
+                    // 静止时真值在 -2.72 / -3.33 之间跳台阶，0.61°/0.033s 被算成 18.5°/s 的假角速度，
+                    // 于是"过冲不往回修"和"预测刹车"两条分支双双误判为正在转头 → send 直接归 0，
+                    // 实测 58% 的帧发 0、42% 发 -3.33，飞控窗口永远数不满。
+                    // 现在：先 3 帧中值滤掉单帧台阶，再用最近 5 帧对**真实时间戳**做最小二乘求斜率。
+                    static float m_hist[3] = {0.f, 0.f, 0.f};
+                    static int   m_n = 0;
+                    m_hist[0] = m_hist[1]; m_hist[1] = m_hist[2]; m_hist[2] = rot;
+                    if (m_n < 3) m_n++;
+                    if (m_n >= 3) {
+                        const float a = m_hist[0], b = m_hist[1], c = m_hist[2];
+                        rot = std::max(std::min(a, b), std::min(std::max(a, b), c));   // 3 帧中值
+                    }
+
+                    const int SLOPE_N = 5;                                    // 5 帧 ≈ 150ms @30Hz
+                    static float sl_t[SLOPE_N], sl_r[SLOPE_N];
+                    static int   sl_n = 0, sl_i = 0;
+                    const double now_s = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    sl_t[sl_i] = (float)now_s;
+                    sl_r[sl_i] = rot;
+                    sl_i = (sl_i + 1) % SLOPE_N;
+                    if (sl_n < SLOPE_N) sl_n++;
+
+                    float slope_rad_s = 0.0f;                                 // 真实角速度 rad/s（不再用写死的 0.033）
+                    if (sl_n >= 3) {
+                        const int i0 = (sl_i - sl_n + SLOPE_N) % SLOPE_N;
+                        const float t0 = sl_t[i0], r0 = sl_r[i0];
+                        float stt = 0.f, str = 0.f;
+                        for (int k = 0; k < sl_n; ++k) {
+                            const int id = (i0 + k) % SLOPE_N;
+                            const float dt = sl_t[id] - t0, dr = sl_r[id] - r0;
+                            stt += dt * dt; str += dt * dr;
+                        }
+                        if (stt > 1e-6f) slope_rad_s = str / stt;
+                    }
+
+                    // d_rot 保持"每 30ms 增量"的量纲，KD 的标定含义不变
+                    const float d_rot = slope_rad_s * 0.033f;
                     rot_prev = rot;
                     const float rot_raw = rot;
 
-                    // ===== 持续 <3° 锁存 =====
-                    // 连续 30 帧(≈1s) |rot|<3° → 锁存，之后一直发 <3°（噪声顶不出去）
-                    // 偏角重新 >5° → 解锁，恢复正常纠偏
+                    // ===== 持续 <TOL 锁存（2026-11-16 v6：三孔也允许，靠保守偏置保证精度）=====
+                    // 三孔 rect+bias 有 ±2° 不确定度。要允许它参与锁存，就把发送值上抬 1.0°，
+                    // 于是三孔必须"修正后 <1.0°"才能凑满 30 帧 → 真值最坏约 3°，仍在容差内。
                     if (fabsf(rot) < TOL) {
                         if (small_cnt < 30) small_cnt++;
                         if (small_cnt >= 30) locked = true;
@@ -1784,10 +2004,14 @@ void ProcessDetection()
 
                     float send_v;
                     // 过冲后"不往回修"：偏角在 10° 内且正在远离 0（惯性还在往外走）→ 发 0 停住
-                    // 这一条专门治"转过头再往回拽"造成的来回摆；正常趋近 0 时 d_rot 与 rot 反号，不会命中
-                    const bool overshoot = (fabsf(rot) < 10.0f * 3.14159265f / 180.0f) && (rot * d_rot > 0.0f);
-                    if (fabsf(rot) < DEAD) {
-                        send_v = 0.0f;                                     // 死区：角度已经很小，不修
+                    // 2026-11-16：加 BRAKE_MIN 下限。3° 以内不再归零，交给 PD 连续输出，
+                    // 否则"发 0 / 发真值"交替会让飞控窗口极差 = 偏角本身（实测 3.33°），10 秒闸门永远过不了
+                    const bool overshoot = (fabsf(rot) < 10.0f * 3.14159265f / 180.0f)
+                                        && (fabsf(rot) > BRAKE_MIN)
+                                        && (fabsf(slope_rad_s) > BRAKE_W)
+                                        && (rot * d_rot > 0.0f);
+                    if (fabsf(rot) < (has_geo ? DEAD : 0.0f)) {
+                        send_v = 0.0f;                                     // 死区：角度已经很小，不修（三孔不启用）
                     } else if (overshoot) {
                         send_v = 0.0f;                                     // 转过头了：不往回修，停住
                     } else if (locked) {
@@ -1798,23 +2022,64 @@ void ProcessDetection()
                     } else {
                         // 未锁存：正常纠偏 + 过冲预测刹车
                         send_v = rot - KD * d_rot;
-                        float w_rad = d_rot / 0.033f;                  // 角速度 rad/s
-                        float rot_pred = rot + w_rad * LAT_S;          // 预测延迟后的位置
-                        if (rot * rot_pred < 0.0f && fabsf(rot) < 8.0f * 3.14159265f / 180.0f) {
-                            send_v = 0.0f;                             // 会越过零点：刹车
+                        // 2026-11-16：用真实斜率预测（原为 d_rot/0.033，帧率浮动 26~39fps 时误差达 31%）
+                        const float rot_pred = rot + slope_rad_s * LAT_S;
+                        if (rot * rot_pred < 0.0f && fabsf(rot) > BRAKE_MIN
+                            && fabsf(slope_rad_s) > BRAKE_W
+                            && fabsf(rot) < 8.0f * 3.14159265f / 180.0f) {
+                            send_v = 0.0f;                             // 会越过零点：刹车（仅大偏角）
                         }
                         if (send_v >  SEND_MAX) send_v =  SEND_MAX;
                         if (send_v < -SEND_MAX) send_v = -SEND_MAX;
                     }
-                    // 变化明显才记（>1°）
-                    if ((fabsf(send_v - rot_raw) > 1.0f * 3.14159265f / 180.0f || locked) && !std::isinf(send_v)) {
+                    // ===== 三孔保守偏置（2026-11-16 v6：0.5° → 1.0°）=====
+                    // 三孔 rect+bias 有 ±2° 不确定度，可能把"实际 4~5°"报成 3° 以内。
+                    // 上抬 1.0° 后，三孔要发出 <3° 的值就得"修正后 <2.0°"，
+                    // 按 ±2° 偏差估，真值最坏约 4°（要压到 3° 以内需上抬 2.0°，那样三孔几乎过不了闸）。
+                    if (!has_geo && fabsf(send_v) > 1e-9f) {
+                        send_v = copysignf(fabsf(send_v) + 1.0f * 3.14159265f / 180.0f, send_v);
+                        if (send_v >  SEND_MAX) send_v =  SEND_MAX;
+                        if (send_v < -SEND_MAX) send_v = -SEND_MAX;
+                    }
+                    // ===== 闸门观测（2026-11-16，只打日志，不改发送值）=====
+                    // 镜像飞控 land_ctrl 阶段2 的判据：|rotation| < 3° 且持续 3s。
+                    // 语义与飞控一致：只有"本帧有效且 |值|>=3°"才重置计时；其余时间墙钟照走
+                    // （即有效帧稀疏时，中间的空档也算在保持时间内 —— 这正是飞控现在的行为）。
+                    const float  GATE_TOL  = 3.0f * 3.14159265f / 180.0f;
+                    const double GATE_HOLD = 3.0;
+                    static double gate_t0  = 0.0;
+                    static bool   gate_ok  = false;
+                    static int    gate_cnt = 0;
+                    if (gate_t0 == 0.0) gate_t0 = now_ang;
+                    if (fabsf(send_v) >= GATE_TOL) {
+                        if (gate_ok)
+                            rotating_logger->info("闸门 3°/3s: [NG]   破坏  当前={:+.2f}°", send_v * 57.2957795f);
+                        gate_t0 = now_ang;
+                        gate_ok = false;
+                    } else if (!gate_ok && (now_ang - gate_t0 >= GATE_HOLD)) {
+                        gate_ok = true;
+                        rotating_logger->info("闸门 3°/3s: [OK]   满足  保持={:.1f}s  当前={:+.2f}°  ==> 飞控此刻会进下降",
+                            now_ang - gate_t0, send_v * 57.2957795f);
+                    }
+                    if ((++gate_cnt % 60) == 0) {          // 每 60 帧 ≈ 2s
+                        rotating_logger->info("闸门 3°/3s: {} 保持={:.1f}s  当前={:+.2f}°",
+                            gate_ok ? "[OK]" : "[..]", now_ang - gate_t0, send_v * 57.2957795f);
+                    }
+                    // 变化明显才记（>1°）、锁存时定期记、另有每 60 帧(≈2s)一条稳态采样
+                    // （去抖后 send 与真值几乎一致，原条件会几乎不触发，台架上啥也看不到）
+                    static int rot_samp_cnt = 0;
+                    const bool force_samp = ((++rot_samp_cnt % 60) == 0);
+                    if ((force_samp || fabsf(send_v - rot_raw) > 1.0f * 3.14159265f / 180.0f || locked) && !std::isinf(send_v)) {
                         static int lock_log_cnt = 0;
                         if (locked && (++lock_log_cnt % 30 == 1)) {
-                            rotating_logger->info("锁存 raw={:.2f}° cnt={} → send={:.2f}°",
-                                rot_raw * 57.2957795f, small_cnt, send_v * 57.2957795f);
+                            rotating_logger->info("锁存 raw={:.2f}° cnt={} w={:.1f}°/s → send={:.2f}°",
+                                rot_raw * 57.2957795f, small_cnt, slope_rad_s * 57.2957795f, send_v * 57.2957795f);
                         } else if (!locked) {
-                            rotating_logger->info("刹/阻 raw={:.2f}° d={:.2f}° → send={:.2f}°",
-                                rot_raw * 57.2957795f, d_rot * 57.2957795f, send_v * 57.2957795f);
+                            // 真的刹车了才叫"刹/阻"，其余是正常 PD 输出（便于按关键字统计刹车次数）
+                            const char* tag = (fabsf(send_v) < 1e-9f && fabsf(rot_raw) > DEAD) ? "刹/阻" : "旋转";
+                            rotating_logger->info("{} raw={:.2f}° w={:.1f}°/s d={:.2f}° → send={:.2f}°",
+                                tag, rot_raw * 57.2957795f, slope_rad_s * 57.2957795f,
+                                d_rot * 57.2957795f, send_v * 57.2957795f);
                         }
                     }
                     rot = send_v;
@@ -1827,10 +2092,10 @@ void ProcessDetection()
                 }
                 }
 
-                cv::Point2f aim = calculateMeanPoint(top_centers); // 到各孔中心距离最短的点 = 质心
+                cv::Point2f aim = calculatePadCenter(top_centers); // 板心：4 孔均值 / 3 孔取对角线中点（2026-11-18）
                 er_center = aim;
-                y = aim.x - 660; // 横向偏移（基准 660，2026-11-13 定；640→600→680→660）
-                x = aim.y - 360; // 纵向偏移（基准 360 = 图像中心，2026-11-10 定）
+                y = aim.x - 660; // 横向偏移（2026-11-18 现场标定：660→640→650→660，本轮取 660）
+                x = aim.y - 370; // 纵向偏移（2026-11-18 现场标定：360→350→370，本轮取 370）
 
                 // 横向 dy：三档阈值
                 bool dyMid = false, dxMid = false;
@@ -1863,6 +2128,9 @@ void ProcessDetection()
                         if (diag_has_geo)
                             snprintf(ang, sizeof(ang), "pca4=%+.2f rect=%+.2f geo4=%+.2f",
                                      diag_pca_deg, diag_rect_deg, diag_geo_deg);
+                        else if (diag_bias_used)
+                            snprintf(ang, sizeof(ang), "rect=%+.2f bias=%+.2f → 已修正(仅%d孔)",
+                                     diag_rect_deg, diag_bias_deg, (int)top_centers.size());
                         else
                             snprintf(ang, sizeof(ang), "rect=%+.2f (仅%d孔,无geo4/pca4)",
                                      diag_rect_deg, (int)top_centers.size());

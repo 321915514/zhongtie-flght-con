@@ -120,7 +120,7 @@ endif()
 # ===== 人工标注回流模块开关 =====
 # ON（默认）：含 Web/遥控器人工标注回流，自动检测失败时触发标注
 # OFF        ：精简生产版，不编译 manual_annotation.cc，失败直接置 0
-option(ENABLE_MANUAL_ANNOTATION "启用人工标注回流模块" OFF)
+option(ENABLE_MANUAL_ANNOTATION "启用人工标注回流模块" ON)  # 2026-12-31: 默认 ON（板上 build 一直用 -D...=ON，避免重新 clone 丢功能）
 
 set(DEMO_SOURCES
     yolov8seg_videocapture_demo.cc
